@@ -18,13 +18,20 @@ logger = logging.getLogger(__name__)
 
 # Exceptions we consider transient and worth retrying. Hard errors
 # (e.g. malformed address, 5xx from the relay) are NOT retried.
-# NOTE: deliberately NOT catching OSError here — smtplib's
-# SMTPException hierarchy roots at OSError, so a broad OSError catch
-# would wrongly retry hard 5xx failures (e.g. SMTPResponseException).
+#
+# We add OSError here because socket.gaierror (DNS resolution failure)
+# is a subclass of OSError and should be retried.
+#
+# We exclude smtplib.SMTPResponseException explicitly below, which inherits
+# from OSError, so the retry logic treats it as a hard failure.
+#
+# Note: smtplib.SMTPTimeoutError is a subclass of TimeoutError (included),
+# so no need to list explicitly.
 _RETRYABLE = (
     smtplib.SMTPServerDisconnected,
     TimeoutError,
     ConnectionError,
+    OSError,
 )
 
 @app.task(
@@ -53,6 +60,17 @@ def send_email(self, payload: dict[str, Any]) -> dict[str, Any]:
             body=notification.body,
         )
     except _RETRYABLE as exc:
+        # Explicitly treat some OSError subclasses as hard failures:
+        # e.g. SMTPResponseException inherits from OSError and must NOT retry.
+        # So we check and re-raise for those.
+        if isinstance(exc, smtplib.SMTPResponseException):
+            notification.status = NotificationStatus.FAILED
+            notification.last_error = f"{type(exc).__name__}: {exc}"
+            logger.error(
+                "send_email.failed id=%s err=%s", notification.id, notification.last_error
+            )
+            return notification.to_dict()
+
         notification.status = NotificationStatus.RETRYING
         notification.last_error = f"{type(exc).__name__}: {exc}"
         logger.warning(
